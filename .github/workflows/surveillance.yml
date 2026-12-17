@@ -1,0 +1,57 @@
+name: Surveillance
+
+# Teste api.oqcm.fr et oqcm.fr toutes les 10 minutes.
+# En cas de panne : ouverture d'un ticket (Issue) "PANNE …" -> e-mail de GitHub.
+# Au retour : le ticket est commenté puis fermé -> nouvel e-mail.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: surveillance
+
+jobs:
+  tester:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Tester les adresses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          verifier () {  # $1 = nom, $2 = adresse, $3 = texte attendu (facultatif)
+            for essai in 1 2 3; do
+              corps=$(curl -fsS --max-time 20 "$2" 2>/tmp/err) && { [ -z "$3" ] || grep -q "$3" <<<"$corps"; } && return 0
+              sleep 20
+            done
+            return 1
+          }
+          signaler () {  # $1 = nom, $2 = adresse, $3 = 0 (ok) / 1 (panne)
+            titre="PANNE $1"
+            num=$(gh issue list -R "$REPO" --state open --search "\"$titre\" in:title" --json number --jq '.[0].number')
+            heure=$(TZ=Europe/Paris date '+%d/%m/%Y %H:%M')
+            if [ "$3" = 1 ] && [ -z "$num" ]; then
+              gh issue create -R "$REPO" --title "$titre" --body "$2 ne répond plus depuis le $heure (heure de Paris), après 3 essais. Détail : $(cat /tmp/err 2>/dev/null)"
+            elif [ "$3" = 0 ] && [ -n "$num" ]; then
+              gh issue close "$num" -R "$REPO" --comment "$2 répond de nouveau ($heure, heure de Paris)."
+            fi
+          }
+          echec=0
+          if verifier "api.oqcm.fr" "https://api.oqcm.fr/api/info" '"'; then signaler "api.oqcm.fr" "https://api.oqcm.fr/api/info" 0; else signaler "api.oqcm.fr" "https://api.oqcm.fr/api/info" 1; echec=1; fi
+          if verifier "oqcm.fr" "https://oqcm.fr/" "Pétanque Suivi Concours"; then signaler "oqcm.fr" "https://oqcm.fr/" 0; else signaler "oqcm.fr" "https://oqcm.fr/" 1; echec=1; fi
+          exit $echec
+
+      # GitHub met en pause les tâches planifiées d'un dépôt public sans commit depuis 60 jours.
+      - name: Garder la surveillance active (le 1er du mois)
+        if: always()
+        run: |
+          [ "$(date -u +%d%H%M | cut -c1-4)" = "0100" ] || exit 0
+          git clone -q --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" d && cd d
+          git config user.name "surveillance" && git config user.email "contact@oqcm.fr"
+          date -u +%FT%TZ > derniere-verification.txt && git add . && git commit -qm "Surveillance active" && git push -q
